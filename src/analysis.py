@@ -6,6 +6,39 @@ import numpy as np
 import pandas as pd
 
 
+# Build one full series, using the newest saved record for each hourly timestamp:
+def saved_hours(frame):
+    frame = frame.copy()
+    frame["time"] = pd.to_datetime(frame["time"], utc=True, format="ISO8601")
+    frame["downloaded_at"] = pd.to_datetime(frame["downloaded_at"], utc=True, format="ISO8601")
+    if frame[["time", "downloaded_at"]].isna().any().any():
+        raise ValueError("Hourly history contains missing sample or download timestamps.")
+    frame = frame.sort_values("downloaded_at", kind="stable")
+    return frame.drop_duplicates("time", keep="last").sort_values("time").copy()
+
+
+# Mark today in the figures and use completed UTC days for summary statistics:
+today_utc = pd.Timestamp.now(tz="UTC").normalize()
+print(f"Figures include all saved dates. Summary statistics end on {(today_utc - pd.Timedelta(days=1)):%d %b %Y} (UTC).")
+
+
+# Mark today and shade dates after today without changing the plotted date range:
+def mark_forecast_period(axes):
+    today_number = mdates.date2num(today_utc)
+    tomorrow_number = mdates.date2num(today_utc + pd.Timedelta(days=1))
+    for index, panel in enumerate(axes):
+        left, right = panel.get_xlim()
+        if left <= today_number <= right:
+            label = f"Today ({today_utc:%d %b}, UTC)" if index == 0 else "_nolegend_"
+            panel.axvline(today_number, color="0.35", linestyle="--", linewidth=1.2, label=label)
+        if right > tomorrow_number:
+            label = "Future forecast days" if index == 0 else "_nolegend_"
+            panel.axvspan(max(left, tomorrow_number), right, color="#dceaf7", alpha=0.65, zorder=0, label=label)
+        panel.set_xlim(left, right)
+    handles, labels = axes[0].get_legend_handles_labels()
+    if handles:
+        axes[0].legend(handles, labels, fontsize=9)
+
 # Find the saved history from the project folder, wherever we run this script:
 project_folder = Path(__file__).resolve().parents[1]
 history_path = project_folder / "data" / "processed" / "daily_sst.csv"
@@ -20,22 +53,12 @@ daily_sst = pd.read_csv(history_path)
 weather_path = project_folder / "data" / "processed" / "hourly_weather.csv"
 weather = pd.read_csv(weather_path)
 
-# Convert forecast and download times into UTC timestamps:
-weather["time"] = pd.to_datetime(weather["time"], utc=True)
-weather["downloaded_at"] = pd.to_datetime(weather["downloaded_at"], utc=True)
-
 # Check how many forecast batches we have collected:
 print(f"Weather batches: {weather['downloaded_at'].nunique()}")
 
-# Select the most recently downloaded weather forecast:
-latest_download = weather["downloaded_at"].max()
-latest_weather = weather[
-    weather["downloaded_at"] == latest_download
-].copy()
-
-# Show which forecast batch will be used for the weather analysis:
-print(f"Latest weather download (UTC): {latest_download}")
-print(f"Hourly records in the latest batch: {len(latest_weather)}")
+# Include every saved batch and backfill, selecting one record per hour:
+weather_history = saved_hours(weather)
+print(f"Unique historical weather hours: {len(weather_history)}")
 
 # Inspect the columns, data types, and first rows:
 weather.info()
@@ -48,7 +71,7 @@ if daily_sst.empty:
     raise ValueError("The history file has no daily values to analyse.")
 
 # Convert the dates and temperatures so we can analyse and plot them:
-daily_sst["time"] = pd.to_datetime(daily_sst["time"], errors="raise")
+daily_sst["time"] = pd.to_datetime(daily_sst["time"], errors="raise", utc=True).dt.tz_localize(None)
 daily_sst["sst"] = pd.to_numeric(daily_sst["sst"], errors="raise")
 if daily_sst["time"].isna().any():
     raise ValueError("Some rows have no date. Check the history file before analysing it.")
@@ -85,19 +108,20 @@ if not daily_sst["sst"].notna().any():
 # Leave gaps in the line where a daily temperature or date is missing:
 plot_sst = daily_sst["sst"].reindex(expected_dates)
 
-# Summarise the available daily means over this saved forecast period:
-available_sst = plot_sst.dropna()
-print("-----SST statistics------")
+# Summarise the available daily means over the saved historical period:
+available_sst = plot_sst[plot_sst.index < today_utc.tz_localize(None)].dropna()
+print("-----SST statistics for completed UTC days------")
 print(f"Available daily means: {len(available_sst)}")
 print(f"Mean SST: {available_sst.mean():.3f} °C")
 print(f"Median SST: {available_sst.median():.3f} °C")
-print(f"Minimum SST: {available_sst.min():.3f} °C on {available_sst.idxmin():%d %b %Y}")
-print(f"Maximum SST: {available_sst.max():.3f} °C on {available_sst.idxmax():%d %b %Y}")
+if not available_sst.empty:
+    print(f"Minimum SST: {available_sst.min():.3f} °C on {available_sst.idxmin():%d %b %Y}")
+    print(f"Maximum SST: {available_sst.max():.3f} °C on {available_sst.idxmax():%d %b %Y}")
 print(f"Sample standard deviation: {available_sst.std(ddof=1):.3f} °C")
 
 # Use elapsed days to describe the change across this period:
-elapsed_days = (available_sst.index - available_sst.index[0]).days.to_numpy()
 if len(available_sst) >= 2:
+    elapsed_days = (available_sst.index - available_sst.index[0]).days.to_numpy()
     slope, intercept = np.polyfit(elapsed_days, available_sst.to_numpy(), 1)
     total_change = available_sst.iloc[-1] - available_sst.iloc[0]
     print(f"First-to-last SST change: {total_change:+.3f} °C")
@@ -111,15 +135,17 @@ valid_change = daily_change.dropna()
 print("-----daily SST changes (°C/day)------")
 print(daily_change)
 if not valid_change.empty:
-    print(f"Minimum daily change: {valid_change.min():+.3f} °C/day on {valid_change.idxmin():%d %b %Y}")
-    print(f"Maximum daily change: {valid_change.max():+.3f} °C/day on {valid_change.idxmax():%d %b %Y}")
+    completed_changes = valid_change[valid_change.index < today_utc.tz_localize(None)]
+    if not completed_changes.empty:
+        print(f"Minimum completed-day change: {completed_changes.min():+.3f} °C/day on {completed_changes.idxmin():%d %b %Y}")
+        print(f"Maximum completed-day change: {completed_changes.max():+.3f} °C/day on {completed_changes.idxmax():%d %b %Y}")
 else:
     print("No consecutive days with available SST values to compare.")
 
 # Plot the SST history and daily changes on separate panels with a shared date axis:
 figure, (axis, change_axis) = plt.subplots(2, 1, figsize=(10, 8), sharex=True)
 axis.plot(plot_sst.index, plot_sst, marker="o")
-axis.set_title("Saved daily sea-surface temperature forecasts")
+axis.set_title("Daily mean SST · saved history and forecasts")
 axis.set_ylabel("Daily mean SST (°C)")
 axis.grid(True, alpha=0.3)
 
@@ -127,7 +153,7 @@ axis.grid(True, alpha=0.3)
 if len(available_sst) >= 2:
     axis.plot(
         available_sst.index, intercept + slope * elapsed_days,
-        linestyle="--", label=f"Linear slope: {slope:+.3f} °C/day",
+        linestyle="--", label=f"Completed-day slope: {slope:+.3f} °C/day",
     )
     axis.legend()
 
@@ -143,19 +169,20 @@ change_axis.grid(True, axis="y", alpha=0.3)
 date_locator = mdates.AutoDateLocator(minticks=4, maxticks=8)
 change_axis.xaxis.set_major_locator(date_locator)
 change_axis.xaxis.set_major_formatter(mdates.DateFormatter("%d %b"))
+mark_forecast_period([axis, change_axis])
 figure.tight_layout()
 
 # Convert the wind's coming-from direction into eastward and northward flow components:
-wind_angle = np.deg2rad(latest_weather["wind_direction_deg"])
-latest_weather["wind_east_ms"] = -latest_weather["wind_speed_ms"] * np.sin(wind_angle)
-latest_weather["wind_north_ms"] = -latest_weather["wind_speed_ms"] * np.cos(wind_angle)
+wind_angle = np.deg2rad(weather_history["wind_direction_deg"])
+weather_history["wind_east_ms"] = -weather_history["wind_speed_ms"] * np.sin(wind_angle)
+weather_history["wind_north_ms"] = -weather_history["wind_speed_ms"] * np.cos(wind_angle)
 
 # Use matching speed and direction values when averaging the wind vectors:
-paired_wind = latest_weather[["wind_east_ms", "wind_north_ms"]].notna().all(axis=1)
-latest_weather.loc[~paired_wind, ["wind_east_ms", "wind_north_ms"]] = np.nan
+paired_wind = weather_history[["wind_east_ms", "wind_north_ms"]].notna().all(axis=1)
+weather_history.loc[~paired_wind, ["wind_east_ms", "wind_north_ms"]] = np.nan
 
 # Calculate daily weather means and count the available hourly values in UTC:
-daily_weather = latest_weather.set_index("time").sort_index().resample("D").agg(
+daily_weather = weather_history.set_index("time").sort_index().resample("D").agg(
     air_temperature_c=("air_temperature_c", "mean"),
     wind_speed_ms=("wind_speed_ms", "mean"),
     air_valid_hours=("air_temperature_c", "count"),
@@ -174,7 +201,7 @@ print(comparison)
 
 # Plot the temperatures together and wind speed below them on their shared dates:
 if comparison.empty:
-    print("The latest weather batch and SST history have no shared dates yet.")
+    print("The weather and SST histories have no shared completed UTC days yet.")
 else:
     comparison_dates = pd.date_range(comparison.index.min(), comparison.index.max(), freq="D")
     comparison = comparison.reindex(comparison_dates)
@@ -188,7 +215,7 @@ else:
     temperature_axis.plot(
         comparison.index, comparison["air_temperature_c"], marker="o", label="Air temperature at 2 m",
     )
-    temperature_axis.set_title("Daily mean SST and air-temperature forecasts")
+    temperature_axis.set_title("Daily mean SST and air temperature · history and forecasts")
     temperature_axis.set_ylabel("Temperature (°C)")
     temperature_axis.legend()
     temperature_axis.grid(True, alpha=0.3)
@@ -222,6 +249,7 @@ else:
     direction_axis.set_xlabel("Date (UTC)")
     direction_axis.xaxis.set_major_locator(mdates.AutoDateLocator(minticks=4, maxticks=8))
     direction_axis.xaxis.set_major_formatter(mdates.DateFormatter("%d %b"))
+    mark_forecast_period([temperature_axis, wind_axis, direction_axis])
     weather_figure.tight_layout()
 
 # Read the saved ocean and salinity forecasts, keeping salinity units as text:
@@ -231,34 +259,30 @@ if marine_path.exists() and salinity_path.exists():
     marine = pd.read_csv(marine_path)
     salinity = pd.read_csv(salinity_path, dtype={"salinity_units": str})
 
-    # Select the latest downloaded batch from each source:
-    marine["time"] = pd.to_datetime(marine["time"], utc=True)
-    marine["downloaded_at"] = pd.to_datetime(marine["downloaded_at"], utc=True)
-    salinity["time"] = pd.to_datetime(salinity["time"], utc=True)
-    salinity["downloaded_at"] = pd.to_datetime(salinity["downloaded_at"], utc=True)
-    latest_marine_download = marine["downloaded_at"].max()
-    latest_salinity_download = salinity["downloaded_at"].max()
-    latest_marine = marine[marine["downloaded_at"] == latest_marine_download].copy()
-    latest_salinity = salinity[salinity["downloaded_at"] == latest_salinity_download].copy()
-    if latest_marine.empty or latest_salinity.empty:
-        raise ValueError("The ocean and salinity files need at least one downloaded batch.")
+    # Include all ocean and salinity records, including recovered data and future forecasts:
+    marine_history = saved_hours(marine)
+    salinity_history = saved_hours(salinity)
 
-    # Check that salinity refers to one depth and one set of units before averaging:
-    if latest_salinity["depth"].nunique() != 1 or latest_salinity["salinity_units"].nunique() != 1:
-        raise ValueError("The salinity batch mixes depths or units. Check it before comparing daily means.")
-    salinity_depth = latest_salinity["depth"].iloc[0]
-    salinity_units = latest_salinity["salinity_units"].iloc[0]
-    print(f"Ocean batch downloaded (UTC): {latest_marine_download}")
-    print(f"Salinity batch downloaded (UTC): {latest_salinity_download}")
+    # Check that the historical salinity samples use a consistent surface layer and units:
+    if salinity_history.empty or marine_history.empty:
+        raise ValueError("Ocean and salinity histories need at least one saved sample.")
+    salinity_depth = salinity_history["depth"].iloc[0]
+    if not np.allclose(salinity_history["depth"], salinity_depth, rtol=0, atol=0.0001):
+        raise ValueError("The salinity history mixes sampling depths. Check it before averaging.")
+    if salinity_history["salinity_units"].nunique() != 1:
+        raise ValueError("The salinity history mixes units. Check it before averaging.")
+    salinity_units = salinity_history["salinity_units"].iloc[0]
+    print(f"Unique historical ocean hours: {len(marine_history)}")
+    print(f"Unique historical salinity hours: {len(salinity_history)}")
     print(f"Salinity sampling depth: {salinity_depth:.3f} m; source units: {salinity_units}")
 
-    # Apply the existing broad SST check to this hourly marine batch:
-    latest_marine["sst_c"] = latest_marine["sst_c"].where(latest_marine["sst_c"].between(-2.5, 40))
+    # Apply the existing broad SST check to the historical hourly marine series:
+    marine_history["sst_c"] = marine_history["sst_c"].where(marine_history["sst_c"].between(-2.5, 40))
 
     # Average current components using only hours with both components available:
-    paired_current = latest_marine[["current_east_ms", "current_north_ms"]].notna().all(axis=1)
-    latest_marine.loc[~paired_current, ["current_east_ms", "current_north_ms"]] = np.nan
-    daily_marine = latest_marine.set_index("time").sort_index().resample("D").agg(
+    paired_current = marine_history[["current_east_ms", "current_north_ms"]].notna().all(axis=1)
+    marine_history.loc[~paired_current, ["current_east_ms", "current_north_ms"]] = np.nan
+    daily_marine = marine_history.set_index("time").sort_index().resample("D").agg(
         sst_c=("sst_c", "mean"),
         current_speed_ms=("current_speed_ms", "mean"),
         current_east_ms=("current_east_ms", "mean"),
@@ -270,7 +294,7 @@ if marine_path.exists() and salinity_path.exists():
     )
 
     # Average salinity on the same UTC day boundaries and keep the hourly counts:
-    daily_salinity = latest_salinity.set_index("time").sort_index().resample("D").agg(
+    daily_salinity = salinity_history.set_index("time").sort_index().resample("D").agg(
         sss=("sss", "mean"),
         salinity_hours=("sss", "count"),
     )
@@ -278,9 +302,9 @@ if marine_path.exists() and salinity_path.exists():
     print("-----daily ocean comparison (UTC days)------")
     print(ocean_comparison)
 
-    # Compare the sources only on dates present in both latest forecast batches:
+    # Compare the sources only on dates present in both historical series:
     if ocean_comparison.empty:
-        print("The latest ocean and salinity forecasts have no shared dates yet.")
+        print("The ocean and salinity histories have no shared completed UTC days yet.")
     else:
         ocean_dates = pd.date_range(ocean_comparison.index.min(), ocean_comparison.index.max(), freq="D")
         ocean_comparison = ocean_comparison.reindex(ocean_dates)
@@ -291,7 +315,7 @@ if marine_path.exists() and salinity_path.exists():
 
         # Keep each variable on its own labelled axis so their units stay clear:
         ocean_axes[0].plot(ocean_comparison.index, ocean_comparison["sst_c"], marker="o")
-        ocean_axes[0].set_title("Daily mean SST from the latest ocean forecast")
+        ocean_axes[0].set_title("Daily mean SST · ocean history and forecasts")
         ocean_axes[0].set_ylabel("SST (°C)")
         ocean_axes[1].plot(ocean_comparison.index, ocean_comparison["sss"], marker="o", color="darkorange")
         ocean_axes[1].set_title(f"Daily mean surface-layer salinity · depth {salinity_depth:.3f} m")
@@ -327,6 +351,7 @@ if marine_path.exists() and salinity_path.exists():
             ocean_axis.grid(True, alpha=0.3)
         ocean_axes[4].xaxis.set_major_locator(mdates.AutoDateLocator(minticks=4, maxticks=8))
         ocean_axes[4].xaxis.set_major_formatter(mdates.DateFormatter("%d %b"))
+        mark_forecast_period(ocean_axes)
         ocean_figure.tight_layout()
 else:
     print("Run ingestion to save both hourly_marine.csv and hourly_salinity.csv for the ocean comparison.")

@@ -7,7 +7,7 @@ import pandas as pd
 
 
 # Download and save surface salinity for the same forecast dates as our ocean batch:
-def collect_salinity(latitude, longitude, start_time, end_time):
+def collect_salinity(latitude, longitude, start_time, end_time, missing_only=False):
     dataset_id = "cmems_mod_bal_phy_anfc_PT1H-i"
 
     # Open the nearest grid cell without assuming that the model has a zero-metre layer:
@@ -56,6 +56,24 @@ def collect_salinity(latitude, longitude, start_time, end_time):
     history_path = Path("data/processed/hourly_salinity.csv")
     if history_path.exists():
         saved_salinity = pd.read_csv(history_path, dtype={"salinity_units": str})
+        # During backfilling, add only timestamps absent from the saved history:
+        if missing_only:
+            saved_times = pd.to_datetime(saved_salinity["time"], utc=True)
+            salinity_df = salinity_df[~salinity_df["time"].isin(saved_times)].copy()
+    else:
+        saved_salinity = pd.DataFrame()
+
+    if missing_only:
+        # Record that these values were retrieved later from the Copernicus archive:
+        salinity_df["retrieval_type"] = "backfill"
+        salinity_df["source"] = "Copernicus Baltic analysis/forecast archive"
+        salinity_df["raw_file"] = raw_path.as_posix()
+
+    if salinity_df.empty:
+        print("No missing salinity timestamps to add.")
+        return
+
+    if not saved_salinity.empty:
         salinity_df = pd.concat([saved_salinity, salinity_df], ignore_index=True)
     salinity_df["time"] = pd.to_datetime(salinity_df["time"], utc=True)
     salinity_df = salinity_df.drop_duplicates(subset=["downloaded_at", "time"], keep="last")
